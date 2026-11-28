@@ -156,6 +156,47 @@ def test_cancel_reaps_the_warm_child_in_the_interrupt_path(tmp_path):
         conv.close()  # idempotent after a terminal cancel
 
 
+def test_registry_caps_idle_warm_children_across_conversations(tmp_path, monkeypatch):
+    """Each Hermes conversation parks one warm agy child between turns. Distinct conversations (cron runs,
+    delegated children) must not accumulate children for the whole idle TTL: beyond the process-wide cap the
+    least-recently-used idle ones are reaped, and a conversation mid-turn is never touched."""
+    from dataclasses import replace
+
+    from antigravity_acp_mcp.conversation import MAX_IDLE_WARM_ENV, Registry
+    behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "r.log"), "new_delay": 0})
+    conns: dict[str, AcpConnection] = {}
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        conns[key] = conn
+        return conn
+
+    monkeypatch.setenv(MAX_IDLE_WARM_ENV, "2")
+    reg = Registry(spawn)  # default (long) idle TTL: only the cap can reap here
+    try:
+        convs = {}
+        for key in ("k1", "k2", "k3"):
+            convs[key] = reg.get(key)
+            convs[key].run([SYS, {"role": "user", "content": key}], [], "m")
+            time.sleep(0.01)
+        convs["k1"].view = replace(convs["k1"].view, live=True)  # mid-turn: tool calls handed to Hermes
+        reg.get("k4")
+        assert not convs["k1"].closed and conns["k1"]._proc.poll() is None
+        assert not convs["k3"].closed and conns["k3"]._proc.poll() is None
+        assert not convs["k2"].closed  # 2 idle warm children (k2, k3) == cap
+        convs["k4"] = reg.get("k4")
+        convs["k4"].run([SYS, {"role": "user", "content": "k4"}], [], "m")
+        convs["k1"].view = replace(convs["k1"].view, live=False)
+        reg.get("k5")  # idle warm now k1, k2, k3, k4 -> the two least recently used go
+        assert convs["k1"].closed and convs["k2"].closed
+        assert conns["k1"]._proc.poll() is not None and conns["k2"]._proc.poll() is not None
+        assert not convs["k3"].closed and not convs["k4"].closed
+    finally:
+        reg.close_all()
+
+
 def test_registry_replaces_a_cancelled_conversation(tmp_path):
     from antigravity_acp_mcp.conversation import Registry
     behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "r.log"), "new_delay": 0})
