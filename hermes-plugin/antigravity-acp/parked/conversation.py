@@ -23,6 +23,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import os
 import queue
 import re
 import secrets
@@ -68,6 +69,19 @@ logger = logging.getLogger(__name__)
 STEP_DEADLINE_SECONDS = 90.0  # per model step (no ACP activity); no _await runs while Hermes executes a tool
 COLLECT_WINDOW_SECONDS = 0.3  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
+MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
+IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
+MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
+
+
+def _env_number(name: str, default: float, *, minimum: float) -> float:
+    """Operator override read per call; garbage, NaN or values below ``minimum`` fall back to the default."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    return value if value >= minimum else default
 GUARD_TEXT = "already executed; its result is in the conversation above"
 NUDGE_TEXT = ("Your last reply was only {reply!r}, which looks cut off. Reply again with your complete answer to the "
               "user's latest request.")
@@ -1500,24 +1514,48 @@ class Conversation:
 
 
 class Registry:
-    """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped."""
+    """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
-    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS,
-                 max_failovers: int = 1):
+    Every conversation keeps one warm agy child between turns. Without a process-wide bound, every distinct
+    Hermes conversation (each cron run, each delegated child, each chat) parked its own child for the whole
+    idle TTL, and a busy gateway accumulated them until the cgroup OOM-killed it. Idle conversations are
+    therefore reaped after the TTL and, beyond ``max_idle_warm`` children, least-recently-used first. A
+    conversation in the middle of a turn (``live``: a step running or tool calls handed to Hermes) is never
+    reaped. Reaping happens on the next ``get()``, so it bounds accumulation, not simultaneous activity.
+    """
+
+    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
+                 max_idle_warm: int | None = None, max_failovers: int = 1):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
+        self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+
+    def _limits(self) -> tuple[float, int]:
+        ttl = self._idle_ttl if self._idle_ttl is not None else _env_number(
+            IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0)
+        cap = self._max_idle_warm if self._max_idle_warm is not None else int(_env_number(
+            MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0.0))
+        return ttl, max(0, cap)
 
     def get(self, key: str) -> Conversation:
         if not key:
             return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
         now = time.monotonic()
+        ttl, cap = self._limits()
         with self._lock:
             idle = [k for k, c in self._conversations.items()
-                    if k != key and not c.live and not c.closed and now - c.last_used > self._idle_ttl]
+                    if k != key and not c.live and not c.closed and now - c.last_used > ttl]
             reaped = [self._conversations.pop(k) for k in idle]
+            warm_idle = sorted(
+                ((c.last_used, k) for k, c in self._conversations.items()
+                 if k != key and not c.live and not c.closed and c.conn is not None),
+            )
+            # At most ``cap`` idle warm children besides the conversation being served now.
+            for _, k in warm_idle[:max(0, len(warm_idle) - cap)]:
+                reaped.append(self._conversations.pop(k))
             conv = self._conversations.get(key)
             if conv is not None and conv.closed:
                 # A cancelled conversation is terminal: its warm child is already
@@ -1529,6 +1567,9 @@ class Registry:
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers)
+        if reaped:
+            logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
+                        len(reaped), ttl, cap)
         for c in reaped:
             c.close()
         return conv
