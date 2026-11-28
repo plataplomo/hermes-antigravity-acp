@@ -204,6 +204,8 @@ def new_session(
                 break
         picked = select_model(conn, session.session_id, result, model or "", thinking)
     session.effective_model = picked or _reported_session_model(result)
+    logger.info("acp-mcp model selection: requested_model=%s thinking=%s effective_model=%s",
+                model or "-", thinking or "-", session.effective_model or "-")
     return session
 
 
@@ -237,6 +239,12 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
     """
     legacy = [str(m.get("modelId")) for m in (new_result.get("models") or {}).get("availableModels") or []
               if isinstance(m, dict)]
+    if model and model.rpartition("-")[2] in THINKING_LEVELS and model in legacy:
+        # An effort-qualified id the server offers is an explicit choice (``gemini-4-neon-xhigh``): it wins over
+        # Hermes' global ``reasoning_effort``, exactly as on the Replay engine. Swapping its suffix silently served
+        # ``-medium`` for every ``-xhigh`` request whenever ``agent.reasoning_effort: medium`` was configured.
+        _set_model(conn, session_id, new_result, model)
+        return model
     picked = _composite(model, thinking, legacy) if model else ""
     if picked:
         _set_model(conn, session_id, new_result, picked)

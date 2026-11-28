@@ -110,14 +110,18 @@ def calls(conn):
 
 
 @pytest.mark.parametrize(("model", "thinking", "expected"), [
-    # composite id with an offered sibling: the suffix is swapped, no extra option call
-    ("fake-model-a-medium", "xhigh", [("session/set_model", "fake-model-a-xhigh")]),
+    # an offered effort-qualified id is an explicit choice: Hermes' global effort never swaps its suffix
+    # (live regression: agent.reasoning_effort=medium served gemini-4-neon-medium for every -xhigh request)
+    ("fake-model-a-xhigh", "medium", [("session/set_model", "fake-model-a-xhigh")]),
+    ("fake-model-a-medium", "xhigh", [("session/set_model", "fake-model-a-medium")]),
     ("fake-model-a-medium", "medium", [("session/set_model", "fake-model-a-medium")]),
-    # no exact sibling: nearest sibling, then thought_level set to the nearest level it offers
-    ("fake-model-b-high", "xhigh", [("session/set_model", "fake-model-b-high"),
-                                    ("session/set_config_option", "high")]),
-    ("fake-model-b-high", "low", [("session/set_model", "fake-model-b-high"),
-                                  ("session/set_config_option", "low")]),
+    ("fake-model-b-high", "xhigh", [("session/set_model", "fake-model-b-high")]),
+    ("fake-model-b-high", "low", [("session/set_model", "fake-model-b-high")]),
+    # composite-looking id the server does not offer: nearest offered sibling by effort
+    ("fake-model-a-max", "xhigh", [("session/set_model", "fake-model-a-max"),
+                                   ("session/set_config_option", "high")]),
+    ("fake-model-c-low", "high", [("session/set_model", "fake-model-c-low"),
+                                  ("session/set_config_option", "high")]),
     # not a composite id: the model as requested, then the option
     ("m", "medium", [("session/set_model", "m"), ("session/set_config_option", "medium")]),
     # no effort: the model id alone decides
