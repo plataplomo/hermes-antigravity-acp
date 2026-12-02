@@ -1476,3 +1476,57 @@ def test_auxiliary_guardian_call_does_not_reset_main_parked_or_continued_convers
             reg_to_close = acp_mcp_client._registries.pop(reg_key, None)
         if reg_to_close is not None:
             reg_to_close.close_all()
+
+
+def test_step_deadline_default_and_env_override(tmp_path, monkeypatch):
+    from antigravity_acp_mcp.conversation import STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS
+
+    assert STEP_DEADLINE_SECONDS == 300.0
+    monkeypatch.delenv(STEP_DEADLINE_ENV, raising=False)
+    c_default = Conversation("k-default", lambda k, c: None, cwd=str(tmp_path))
+    assert c_default.step_deadline == 300.0
+
+    monkeypatch.setenv(STEP_DEADLINE_ENV, "420")
+    c_env = Conversation("k-env", lambda k, c: None, cwd=str(tmp_path))
+    assert c_env.step_deadline == 420.0
+
+    c_explicit = Conversation("k-explicit", lambda k, c: None, step_deadline=12.5, cwd=str(tmp_path))
+    assert c_explicit.step_deadline == 12.5
+
+    for bad in ("not-a-number", "0", "-5", "nan"):
+        monkeypatch.setenv(STEP_DEADLINE_ENV, bad)
+        c_bad = Conversation("k-bad", lambda k, c: None, cwd=str(tmp_path))
+        assert c_bad.step_deadline == STEP_DEADLINE_SECONDS
+
+
+def test_spawn_factory_initialize_timeout_default_and_env_override(tmp_path, monkeypatch):
+    import antigravity_acp_mcp.client as parked_client
+
+    seen_timeouts: list[float | None] = []
+
+    class _FakeConn:
+        def __init__(self, command, args, cwd, mux_env=None):
+            self.closed = False
+
+        def start(self):
+            pass
+
+        def initialize(self, timeout=None):
+            seen_timeouts.append(timeout)
+            return {}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(parked_client, "AcpConnection", _FakeConn)
+    monkeypatch.delenv(parked_client.INITIALIZE_TIMEOUT_ENV, raising=False)
+    _spawn_factory("fake-cmd", [])("k1", str(tmp_path))
+    assert seen_timeouts[-1] == 60.0
+
+    monkeypatch.setenv(parked_client.INITIALIZE_TIMEOUT_ENV, "95")
+    _spawn_factory("fake-cmd", [])("k2", str(tmp_path))
+    assert seen_timeouts[-1] == 95.0
+
+    monkeypatch.setenv(parked_client.INITIALIZE_TIMEOUT_ENV, "0")
+    _spawn_factory("fake-cmd", [])("k3", str(tmp_path))
+    assert seen_timeouts[-1] == 60.0
