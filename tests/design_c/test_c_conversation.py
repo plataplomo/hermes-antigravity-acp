@@ -1577,3 +1577,70 @@ def test_warm_child_recycled_after_max_sessions_per_conn(tmp_path, monkeypatch):
         assert conv.conn is spawned[1] and not spawned[1].exited
     finally:
         conv.close()
+
+
+def test_resume_held_after_hermes_expanded_tool_call_batch_stays_on_same_prompt(tmp_path):
+    tools_with_bridge = [
+        *TOOLS,
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_call",
+                "description": "invoke deferred tools",
+                "parameters": {"type": "object", "properties": {"calls": {"type": "array"}}},
+            },
+        },
+    ]
+    conv, log = make_conv(tmp_path, [
+        [{"call": {"name": "tool_call", "arguments": {
+            "calls": [{"name": "todo_list", "arguments": {"a": 1}}, {"name": "process_manage", "arguments": {"b": 2}}]
+        }}}, {"text": "batch done"}],
+        [{"text": "follow-up ok"}],
+    ])
+    try:
+        msgs = [SYS, U1]
+        r1 = conv.run(msgs, tools_with_bridge, "m")
+        assert len(r1["tool_calls"]) == 1
+        parent = r1["tool_calls"][0]
+        assert parent.name == "tool_call"
+
+        # Simulate Hermes expand_local_tool_batches() splitting 1 tool_call into [parent.id, synth_id].
+        synth_id = "call_synth_expanded_1"
+        msgs += [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": parent.id, "type": "function", "function": {
+                        "name": "tool_call",
+                        "arguments": json.dumps({"calls": [{"name": "todo_list", "arguments": {"a": 1}}]}),
+                    }},
+                    {"id": synth_id, "type": "function", "function": {
+                        "name": "tool_call",
+                        "arguments": json.dumps({"calls": [{"name": "process_manage", "arguments": {"b": 2}}]}),
+                    }},
+                ],
+            },
+            {"role": "tool", "tool_call_id": parent.id, "content": '{"todo":"ok"}'},
+            {"role": "tool", "tool_call_id": synth_id, "content": '{"proc":"running"}'},
+        ]
+        r2 = conv.run(msgs, tools_with_bridge, "m")
+        assert r2["tool_calls"] == [] and r2["text"] == "batch done"
+        ev = events(log)
+        # Same single ACP prompt (resume_held, NOT replay) and combined JSON answer delivered to parked MCP call.
+        assert [e["n"] for e in ev if e["ev"] == "prompt"] == [0]
+        answers = [e["text"] for e in ev if e["ev"] == "answer"]
+        assert len(answers) == 1
+        assert json.loads(answers[0]) == {"results": [{"todo": "ok"}, {"proc": "running"}]}
+
+        # Subsequent user turn continues on the same ACP session with delta only (view adopted expanded ids).
+        msgs += [
+            {"role": "assistant", "content": "batch done"},
+            {"role": "user", "content": "next step"},
+        ]
+        r3 = conv.run(msgs, tools_with_bridge, "m")
+        assert r3["text"] == "follow-up ok"
+        prompts = [e for e in events(log) if e["ev"] == "prompt"]
+        assert len(prompts) == 2 and prompts[1]["sid"] == prompts[0]["sid"] and prompts[1]["text"] == "next step"
+    finally:
+        conv.close()
