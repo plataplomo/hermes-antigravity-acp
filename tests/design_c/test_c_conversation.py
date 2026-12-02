@@ -1530,3 +1530,50 @@ def test_spawn_factory_initialize_timeout_default_and_env_override(tmp_path, mon
     monkeypatch.setenv(parked_client.INITIALIZE_TIMEOUT_ENV, "0")
     _spawn_factory("fake-cmd", [])("k3", str(tmp_path))
     assert seen_timeouts[-1] == 60.0
+
+
+def test_warm_child_recycled_after_max_sessions_per_conn(tmp_path, monkeypatch):
+    from antigravity_acp_mcp.conversation import MAX_SESSIONS_PER_CONN, MAX_SESSIONS_PER_CONN_ENV
+
+    assert MAX_SESSIONS_PER_CONN == 3
+    monkeypatch.setenv(MAX_SESSIONS_PER_CONN_ENV, "2")
+
+    log = tmp_path / "recycle.log"
+    behaviour = json.dumps({
+        "script": [[{"text": "ok"}], [{"text": "ok"}], [{"text": "ok"}], [{"text": "ok"}]],
+        "log": str(log),
+    })
+    spawned: list[AcpConnection] = []
+
+    def spawn(key: str, cwd: str) -> AcpConnection:
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        spawned.append(conn)
+        return conn
+
+    conv = Conversation("k-recycle", spawn, cwd=str(tmp_path))
+    try:
+        # Turn 1 opens session #1 on child #1.
+        msgs = [SYS, {"role": "user", "content": "u1"}]
+        assert conv.run(msgs, TOOLS, "m")["text"] == "ok"
+        assert len(spawned) == 1
+        # Continue turns stay on session #1 and never trigger child recycling.
+        msgs += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "u2"}]
+        assert conv.run(msgs, TOOLS, "m")["text"] == "ok"
+        msgs += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "u3"}]
+        assert conv.run(msgs, TOOLS, "m")["text"] == "ok"
+        assert len(spawned) == 1 and not spawned[0].exited
+
+        # First replay opens session #2 on the SAME child #1 (limit=2).
+        assert conv.run([SYS, {"role": "user", "content": "fresh-2"}], TOOLS, "m")["text"] == "ok"
+        assert len(spawned) == 1 and not spawned[0].exited
+
+        # Second replay (3rd session open) exceeds limit=2 -> recycles child #1 and spawns child #2.
+        assert conv.run([SYS, {"role": "user", "content": "fresh-3"}], TOOLS, "m")["text"] == "ok"
+        assert len(spawned) == 2
+        assert spawned[0].exited
+        assert spawned[0]._proc is not None and spawned[0]._proc.poll() is not None
+        assert conv.conn is spawned[1] and not spawned[1].exited
+    finally:
+        conv.close()
