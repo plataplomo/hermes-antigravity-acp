@@ -66,10 +66,11 @@ from .session import AcpSession, new_session
 
 logger = logging.getLogger(__name__)
 
-STEP_DEADLINE_SECONDS = 90.0  # per model step (no ACP activity); no _await runs while Hermes executes a tool
+STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
 COLLECT_WINDOW_SECONDS = 0.3  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
+STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 
@@ -758,7 +759,7 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 class Conversation:
     def __init__(self, key: str, spawn: Callable[[str, str], AcpConnection], *, stateless: bool = False,
-                 step_deadline: float = STEP_DEADLINE_SECONDS, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
+                 step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
                  max_failovers: int = 1, failover_deadline: float | None = None,
@@ -767,7 +768,11 @@ class Conversation:
         self.key = key
         self._spawn = spawn  # (key, cwd) -> started + initialized AcpConnection
         self.stateless = stateless
-        self.step_deadline = step_deadline
+        self.step_deadline = (
+            float(step_deadline)
+            if step_deadline is not None
+            else _env_number(STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS, minimum=1.0)
+        )
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
         self.collect_window = max(0.0, float(collect_window))
