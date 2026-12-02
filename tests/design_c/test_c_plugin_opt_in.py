@@ -313,3 +313,62 @@ def test_default_official_command_prefers_user_bin_then_path_then_name(monkeypat
     launcher = local_bin / launcher_name
     launcher.write_text("#!/bin/sh\n", encoding="utf-8")
     assert c._default_official_command() == str(launcher)
+
+
+def test_create_client_ignores_foreign_provider_acp_command_leaked_across_fallback(monkeypatch) -> None:
+    """When Hermes falls back from another external-process provider (e.g. Claude DirectSDK)
+    to antigravity-acp, forks like background_review may forward the stale primary acp_command
+    (``claude``). The profile must ignore foreign provider commands and keep its own launcher,
+    while still honoring legitimate custom ACP wrapper overrides."""
+    foreign_profile = types.SimpleNamespace(
+        name="custom-other-cli",
+        auth_type="external_process",
+        process_command="/opt/other/bin/other-agent-cli",
+    )
+
+    class StubProviderProfile:
+        def __init__(self, **kwargs: Any) -> None:
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    fake_providers = types.ModuleType("providers")
+    setattr(fake_providers, "list_providers", lambda: [foreign_profile])
+    setattr(fake_providers, "register_provider", lambda _p: None)
+    fake_providers_base = types.ModuleType("providers.base")
+    setattr(fake_providers_base, "ProviderProfile", StubProviderProfile)
+    monkeypatch.setitem(sys.modules, "providers", fake_providers)
+    monkeypatch.setitem(sys.modules, "providers.base", fake_providers_base)
+    monkeypatch.delitem(sys.modules, "antigravity_acp_mcp._plugin_entry", raising=False)
+
+    from antigravity_acp_mcp._plugin_entry import AntigravityAcpMcpProfile
+
+    profile = AntigravityAcpMcpProfile(
+        name="antigravity-acp",
+        aliases=(),
+        display_name="Antigravity ACP",
+        description="test",
+        api_mode="chat_completions",
+        env_vars=(),
+        base_url="acp://antigravity",
+        auth_type="external_process",
+        supports_vision=True,
+        process_command="/usr/local/bin/antigravity-acp-official",
+        process_args=("--flag",),
+    )
+
+    # Stale primary `claude` CLI leaked via acp_command or command must be dropped.
+    c1 = profile.create_client(acp_command="claude", acp_args=["--print"])
+    assert c1._command == "/usr/local/bin/antigravity-acp-official"
+    assert c1._args == ["--flag"]
+
+    c2 = profile.create_client(acp_command="/home/user/.local/bin/claude", acp_args=["-p"])
+    assert c2._command == "/usr/local/bin/antigravity-acp-official"
+
+    # Dynamically registered foreign external_process provider command is also rejected.
+    c3 = profile.create_client(acp_command="/opt/other/bin/other-agent-cli", acp_args=["serve"])
+    assert c3._command == "/usr/local/bin/antigravity-acp-official"
+
+    # Explicit legitimate ACP wrapper override is preserved unchanged.
+    c4 = profile.create_client(acp_command="/tmp/custom-agy-mux", acp_args=["--mux"])
+    assert c4._command == "/tmp/custom-agy-mux"
+    assert c4._args == ["--mux"]
