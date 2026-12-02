@@ -1,6 +1,7 @@
 """PlanC S3/S4: conversation turns against a fake agy that really calls the parked MCP endpoint."""
 
 import contextlib
+import contextvars
 import json
 import os
 import sys
@@ -1303,3 +1304,175 @@ def test_failed_handshake_and_discover_models_reap_wrapper_descendants(tmp_path,
         assert h._wait_until(lambda: all(not h._pid_alive(p) for p in pids2), timeout=5.0)
     finally:
         h._cleanup_state(s2, pids2)
+
+
+def test_auxiliary_guardian_call_does_not_reset_main_parked_or_continued_conversation(tmp_path, monkeypatch):
+    """Main -> aux guardian -> main keeps the main parked/continued ACP session intact."""
+    import antigravity_acp_mcp.client as acp_mcp_client
+    from antigravity_acp_mcp._hermes_seam import _conversation_affinity
+
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", None)
+    gateway = types.ModuleType("gateway")
+    gateway.__path__ = []
+    session_context = types.ModuleType("gateway.session_context")
+    session_env = {
+        "HERMES_SESSION_ID": f"session-aux-iso-{tmp_path.name}",
+        "HERMES_SESSION_KEY": f"agent:main:telegram:dm:aux-iso:{tmp_path.name}",
+    }
+    session_context.get_session_env = lambda name, default="": session_env.get(name, default)
+    tools_pkg = types.ModuleType("tools")
+    tools_pkg.__path__ = []
+    tools_envs = types.ModuleType("tools.environments")
+    tools_envs.__path__ = []
+    tools_local = types.ModuleType("tools.environments.local")
+    setattr(tools_local, "hermes_subprocess_env", lambda *, inherit_credentials=True: dict(os.environ))
+    provenance = types.ModuleType("tools.skill_provenance")
+    setattr(provenance, "get_current_write_origin", lambda: "assistant_tool")
+    hermes_constants = types.ModuleType("hermes_constants")
+    setattr(hermes_constants, "get_hermes_home", lambda: tmp_path / "hermes-home")
+    setattr(hermes_constants, "apply_subprocess_home_env", lambda env: None)
+    agent_pkg = types.ModuleType("agent")
+    agent_pkg.__path__ = []
+    delegation = types.ModuleType("agent.delegation_context")
+    setattr(delegation, "is_delegated_child_context", lambda: False)
+    aux_var: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+        "auxiliary_relay_call", default=None
+    )
+    aux_mod = types.ModuleType("agent.auxiliary_client")
+    setattr(aux_mod, "_RELAY_AUX_CALL_CONTEXT", aux_var)
+
+    monkeypatch.setitem(sys.modules, "gateway", gateway)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", session_context)
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.environments", tools_envs)
+    monkeypatch.setitem(sys.modules, "tools.environments.local", tools_local)
+    monkeypatch.setitem(sys.modules, "tools.skill_provenance", provenance)
+    monkeypatch.setitem(sys.modules, "hermes_constants", hermes_constants)
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.setitem(sys.modules, "agent.delegation_context", delegation)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux_mod)
+
+    log = tmp_path / "agy.log"
+    behaviour = json.dumps({
+        "script": [
+            [{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "main-turn-1-done"}],
+            [{"text": "guardian-allow-1"}],
+            [{"text": "guardian-allow-2"}],
+            [{"text": "main-turn-2-done"}],
+            [{"text": "compression-summary"}],
+        ],
+        "log": str(log),
+    })
+    client = AntigravityAcpMcpClient(acp_command=sys.executable, acp_args=[FAKE, behaviour])
+    reg_key = (client._command, tuple(client._args))
+    try:
+        main_msgs = [SYS, {"role": "user", "content": "main turn 1"}]
+        main_key = _conversation_affinity(main_msgs, os.getcwd())
+
+        # 1. Main starts a parked tool-call turn.
+        c1 = client.chat.completions.create(model="m", messages=main_msgs, tools=TOOLS)
+        tc = c1.choices[0].message.tool_calls
+        assert c1.choices[0].finish_reason == "tool_calls"
+        assert tc is not None and json.loads(tc[0].function.arguments) == {"k": "a"}
+
+        reg = acp_mcp_client._registry(client._command, client._args)
+        main_conv = reg._conversations[main_key]
+        main_gen_initial = main_conv.gen
+        assert main_conv.live is True
+
+        # 2. Auxiliary guardian runs while main is parked on the tool call.
+        tok = aux_var.set({"task": "guardian", "request_id": "aux-1"})
+        try:
+            guard_msgs_1 = [
+                {"role": "system", "content": "You are the guardian."},
+                {"role": "user", "content": "Inspect fetch(a)"},
+            ]
+            guardian_key = _conversation_affinity(guard_msgs_1, os.getcwd())
+            assert guardian_key != main_key
+            g1 = client.chat.completions.create(model="m", messages=guard_msgs_1)
+            assert g1.choices[0].message.content == "guardian-allow-1"
+        finally:
+            aux_var.reset(tok)
+
+        # Main parked conversation stayed alive and untouched (no cancel/reset).
+        assert main_conv.live is True
+        assert main_conv.gen == main_gen_initial
+        assert not [e for e in events(log) if e["ev"] == "cancel"]
+
+        # 3. Main delivers tool result and resumes the held prompt without replay.
+        main_msgs += [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": tc[0].id,
+                        "type": "function",
+                        "function": {"name": "fetch", "arguments": tc[0].function.arguments},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": tc[0].id, "content": "A"},
+        ]
+        c2 = client.chat.completions.create(model="m", messages=main_msgs, tools=TOOLS)
+        assert c2.choices[0].message.content == "main-turn-1-done"
+        assert main_conv.gen == main_gen_initial
+        assert main_conv.live is False
+
+        # 4. Second guardian call with a new request_id reuses the same guardian slot.
+        guardian_conv = reg._conversations[guardian_key]
+        tok = aux_var.set({"task": "guardian", "request_id": "aux-2"})
+        try:
+            guard_msgs_2 = [
+                {"role": "system", "content": "You are the guardian."},
+                {"role": "user", "content": "Inspect step 2"},
+            ]
+            assert _conversation_affinity(guard_msgs_2, os.getcwd()) == guardian_key
+            g2 = client.chat.completions.create(model="m", messages=guard_msgs_2)
+            assert g2.choices[0].message.content == "guardian-allow-2"
+        finally:
+            aux_var.reset(tok)
+        assert reg._conversations[guardian_key] is guardian_conv
+        assert set(reg._conversations) == {main_key, guardian_key}
+
+        # 5. Main follow-up turn continues on its existing idle ACP session (no replay).
+        main_msgs += [
+            {"role": "assistant", "content": "main-turn-1-done"},
+            {"role": "user", "content": "main turn 2"},
+        ]
+        c3 = client.chat.completions.create(model="m", messages=main_msgs, tools=TOOLS)
+        assert c3.choices[0].message.content == "main-turn-2-done"
+        assert main_conv.gen == main_gen_initial
+
+        # 6. A different auxiliary task gets its own distinct conversation slot.
+        tok = aux_var.set({"task": "compression", "request_id": "aux-3"})
+        try:
+            comp_msgs = [
+                {"role": "system", "content": "Compress context."},
+                {"role": "user", "content": "Summarize history"},
+            ]
+            comp_key = _conversation_affinity(comp_msgs, os.getcwd())
+            assert comp_key not in {main_key, guardian_key}
+            comp_resp = client.chat.completions.create(model="m", messages=comp_msgs)
+            assert comp_resp.choices[0].message.content == "compression-summary"
+        finally:
+            aux_var.reset(tok)
+
+        assert set(reg._conversations) == {main_key, guardian_key, comp_key}
+        assert main_conv.gen == main_gen_initial
+        ev = events(log)
+        # Prompts: 0=main turn 1 (held across hop 2), 1=guardian 1, 2=guardian 2, 3=main turn 2 delta, 4=compression
+        prompts = [e for e in ev if e["ev"] == "prompt"]
+        assert [p["n"] for p in prompts] == [0, 1, 2, 3, 4]
+        assert "main turn 2" in prompts[3]["text"]
+        assert "main turn 1" not in prompts[3]["text"]  # delta continue, not full replay
+        # Only guardian's second independent prompt (step 4) may retire guardian's own prior session;
+        # main's session stayed on its original generation across every auxiliary call.
+        cancels = [e for e in ev if e["ev"] == "cancel"]
+        assert len(cancels) <= 1
+    finally:
+        client.close()
+        with acp_mcp_client._registries_lock:
+            reg_to_close = acp_mcp_client._registries.pop(reg_key, None)
+        if reg_to_close is not None:
+            reg_to_close.close_all()
