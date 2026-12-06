@@ -528,3 +528,33 @@ def test_replay_budget_compacts_earlier_progress_ledger_before_dropping():
     assert "earlier progress messages omitted" in tight_text
     assert "file_119.py" in tight_text
     assert len(image_blocks(tight_blocks)) == len(tight_sink.items)
+
+
+@pytest.mark.parametrize("sys_bytes,active_bytes", [(40_000, 215_000), (200_000, 2_000)])
+def test_replay_budget_keeps_progress_ledger_when_system_and_active_fill_the_budget(sys_bytes, active_bytes):
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # Live shape (orca feeder cron on Neon): the active request alone is ~215 KB, and every tool step that outlives
+    # agy's 170 s tools/call deadline retires the session, so the next turn replays. Dropping ALL progress there
+    # ("progress 0/N (0 compacted)") showed the model a fresh request: it re-created its scratch dir and re-ran the
+    # same inspection after every replay until the iteration cap. The progress ledger must survive the trim.
+    system = {"role": "system", "content": "SYS-HEAD " + ("s" * sys_bytes) + " SYS-TAIL"}
+    msgs = [system, {"role": "user", "content": "TASK-HEAD feeder pass. " + ("p" * active_bytes) + " TASK-TAIL"}]
+    for i in range(46):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"t{i}", "type": "function", "function": {
+                "name": "terminal", "arguments": json.dumps({"command": f"python3 step_{i}.py"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": f"STEP-{i}-DONE " + ("o" * 3_000)})
+
+    sink = _Images()
+    blocks = render_replay(msgs, imgs=sink, max_bytes=MAX_REPLAY_BYTES)
+    text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert len(text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "<ACTIVE_REQUEST_PROGRESS>" in text
+    # The first and the latest completed steps are both visible, so the model continues instead of restarting.
+    assert "step_0.py" in text and "STEP-0-DONE" in text
+    assert "step_45.py" in text and "STEP-45-DONE" in text
+    assert "earlier progress messages omitted" not in text
+    # The oversized fixed sections are middle-trimmed, never amputated at either end.
+    assert "TASK-HEAD" in text and "TASK-TAIL" in text
+    assert "SYS-HEAD" in text and "SYS-TAIL" in text

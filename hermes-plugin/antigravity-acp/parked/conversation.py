@@ -754,6 +754,40 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
     )
     sys_wrapper_overhead = _utf8_bytes("<SYSTEM_INSTRUCTIONS>\n\n</SYSTEM_INSTRUCTIONS>\n\n")
 
+    # Oversized fixed sections (system + active request) must not evict the whole progress ledger: a replay without
+    # progress reads as a fresh request and the model starts over (live: a 215 KB cron prompt, retired by the 170 s
+    # tools/call deadline every few steps, re-ran its first inspection after each replay until the iteration cap).
+    # Reserve room for the compact ledger plus the newest steps in detail (at most a quarter of the budget) by
+    # middle-trimming the active request first (never below half of what remains), then the system band.
+    if _utf8_bytes(candidate) > budget and kept_progress and last_user >= 0:
+        reserve_line_cap = min(_PROGRESS_COMPACT_LINE_BYTES, max(64, budget // 16))
+        ledger_bytes = sum(_utf8_bytes(_compact_progress_line(m, names, reserve_line_cap)) + 1 for m in kept_progress)
+        newest_detail = 2 * min(_HISTORY_TOOL_TRIM_BYTES, max(128, budget // 4))
+        reserve = min(ledger_bytes + newest_detail + prog_wrapper_overhead, budget // 4)
+        target_fixed = budget - reserve
+
+        def _fixed(cap: int | None) -> str:
+            text, _ = _render_pass(
+                kept_history, [], _Images(), sys_texts=sys_texts,
+                hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                active_cap=cap, omit_note=omit_note,
+            )
+            return text
+
+        fixed_bytes = _utf8_bytes(_fixed(active_cap))
+        excess = fixed_bytes - target_fixed
+        if excess > 0:
+            act_bytes = fixed_bytes - _utf8_bytes(_fixed(0))
+            cut_act = min(excess, max(0, act_bytes - min(act_bytes, target_fixed // 2)))
+            if cut_act > 0:
+                active_cap = act_bytes - cut_act
+                excess -= cut_act
+            if excess > 0 and sys_texts:
+                sys_blob = "\n\n".join(sys_texts)
+                keep_sys = _utf8_bytes(sys_blob) - excess
+                sys_texts = [_trim_utf8_middle(sys_blob, keep_sys, "system instructions")] if keep_sys >= 32 else []
+            candidate = _probe()
+
     # Last-resort trimming if fixed sections (system + active + progress) alone exceed budget.
     if _utf8_bytes(candidate) > budget and kept_progress:
         prog_line_cap = min(_HISTORY_TOOL_TRIM_BYTES, max(128, budget // 4))
